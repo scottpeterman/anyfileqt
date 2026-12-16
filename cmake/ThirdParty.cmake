@@ -58,7 +58,7 @@ foreach(_v CMAKE_OSX_ARCHITECTURES CMAKE_OSX_DEPLOYMENT_TARGET CMAKE_OSX_SYSROOT
     endif()
 endforeach()
 string(SHA256 _tp_key
-    "${_tp_libs}|${CMAKE_SYSTEM_NAME}|${CMAKE_SYSTEM_PROCESSOR}|${CMAKE_CXX_COMPILER_ID}|${CMAKE_CXX_COMPILER_VERSION}|${CMAKE_GENERATOR}|${_tp_forward}|recipe-1")
+    "${_tp_libs}|${CMAKE_SYSTEM_NAME}|${CMAKE_SYSTEM_PROCESSOR}|${CMAKE_CXX_COMPILER_ID}|${CMAKE_CXX_COMPILER_VERSION}|${CMAKE_GENERATOR}|${_tp_forward}|recipe-2")
 string(SUBSTRING "${_tp_key}" 0 16 _tp_key)
 set(_tp_dir "${ANYFILE_THIRDPARTY_DIR}/${_tp_key}")
 set(_tp_prefix "${_tp_dir}/prefix")
@@ -200,6 +200,11 @@ if(NOT EXISTS "${_tp_prefix}/.complete")
         -DENABLE_LIBB2=OFF -DENABLE_LZ4=OFF -DENABLE_LZO=OFF -DENABLE_CNG=OFF
         -DENABLE_LIBXML2=OFF -DENABLE_BSDXML=OFF -DENABLE_EXPAT=OFF -DENABLE_WIN32_XMLLITE=OFF
         -DENABLE_PCREPOSIX=OFF -DENABLE_PCRE2POSIX=OFF -DENABLE_LIBGCC=OFF
+        # No regex library at all. Only libarchive's pattern-matching API
+        # (archive_match) uses one, and AnyFile does not. Left on AUTO, Windows
+        # has no POSIX regex in its C library, libarchive falls through to its
+        # PCRE search, and with libgcc off that ends in "libgcc not found".
+        -DPOSIX_REGEX_LIB=NONE
         -DENABLE_ACL=OFF -DENABLE_XATTR=ON -DENABLE_ICONV=ON
         -DENABLE_ZLIB=ON -DENABLE_BZip2=ON -DENABLE_LZMA=ON -DENABLE_ZSTD=ON
         "-DZLIB_INCLUDE_DIR=${_tp_prefix}/include" "-DZLIB_LIBRARY=${_z}"

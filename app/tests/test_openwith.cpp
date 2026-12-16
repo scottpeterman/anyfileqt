@@ -59,8 +59,11 @@ struct Tree {
 
 TEST(xdg_split_exec_follows_the_quoting_rules) {
     using L = QStringList;
-    CHECK_EQ(*xdg::splitExec(R"("/opt/My App/bin/app" --name "a \"b\" \$HOME" %F)"),
-             (L{"/opt/My App/bin/app", "--name", "a \"b\" $HOME", "%F"}));
+    // In a variable, not inside CHECK_EQ: MSVC cannot stringify a raw string
+    // literal that a macro argument contains.
+    const char *quoted = R"("/opt/My App/bin/app" --name "a \"b\" \$HOME" %F)";
+    const L want{"/opt/My App/bin/app", "--name", "a \"b\" $HOME", "%F"};
+    CHECK_EQ(*xdg::splitExec(QString::fromUtf8(quoted)), want);
     CHECK_EQ(*xdg::splitExec("  gedit   %U  "), (L{"gedit", "%U"}));
     CHECK(!xdg::splitExec(R"(app "unterminated)").has_value());
 }
@@ -238,8 +241,9 @@ TEST(openwith_linux_lists_launches_and_sets_default) {
 
     QString err;
     CHECK(platform::openWith({a, b}, apps.value(0), &err));
-    CHECK(settle([&] { return fx::exists(out + "/my notes.txt") && fx::exists(out + "/todo.txt"); }));
-    CHECK_EQ(fx::get(out + "/my notes.txt"), QByteArray("A"));
+    // On the CONTENT, not on the files appearing: cp creates the file before
+    // it writes it, and a fast machine reads the empty file in between.
+    CHECK(settle([&] { return fx::get(out + "/my notes.txt") == "A" && fx::get(out + "/todo.txt") == "B"; }));
 
     // Always use Other: it is the default from now on, first in the list.
     CHECK(platform::setDefaultApp(a, apps.value(1), &err));

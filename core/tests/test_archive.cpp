@@ -216,6 +216,25 @@ TEST(archive_extract_here_follows_archive_utility) {
     for (const QString &n : fx::names(d)) CHECK(!n.contains("anyfile-extract"));
 }
 
+TEST(archive_extract_into_a_folder_reached_through_a_symlink) {
+    // macOS's /tmp and /var are symlinks into /private, and any user folder
+    // can be reached through one. The protection against writing through
+    // symlinks must only apply to links the ARCHIVE made, not to the path
+    // leading to the destination.
+    Scratch t;
+    QDir().mkpath(t.path() + "/real/dest");
+    CHECK(QFile::link(t.path() + "/real", t.path() + "/via"));
+    {
+        Writer w(t.path() + "/real/dest/pack.zip", zip);
+        w.dir("pack/");
+        w.file("pack/a.txt", "a");
+    }
+    const Done x = extract({t.path() + "/via/dest/pack.zip"});
+    CHECK_EQ(x.errors, QStringList());
+    CHECK_EQ(x.r.created, QStringList{t.path() + "/via/dest/pack"});
+    CHECK_EQ(fx::get(t.path() + "/real/dest/pack/a.txt"), QByteArray("a"));
+}
+
 TEST(archive_extract_keeps_everything_inside_the_destination) {
     Scratch t;
     const QString d = t.path() + "/dest";

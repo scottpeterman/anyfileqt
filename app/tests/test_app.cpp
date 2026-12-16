@@ -24,6 +24,10 @@
 #include "app/dropaction.h"
 #include "app/filepane.h"
 #include "app/fsproxy.h"
+#ifdef Q_OS_WIN
+#include <windows.h>  // SetFileAttributesW, for the hidden-folder case
+#endif
+
 #include "app/aboutdialog.h"
 #include "app/mainwindow.h"
 #include "app/navpane.h"
@@ -480,6 +484,11 @@ TEST(navtree_hidden_toggle) {
     const QString r = QDir::cleanPath(t.path());
     QDir().mkpath(r + "/.secret");
     QDir().mkpath(r + "/plain");
+#ifdef Q_OS_WIN
+    // Hidden on Windows is an attribute, not a leading dot.
+    SetFileAttributesW(reinterpret_cast<const wchar_t *>(QDir::toNativeSeparators(r + "/.secret").utf16()),
+                       FILE_ATTRIBUTE_HIDDEN);
+#endif
     NavPane nav;
     nav.setVolumes({fakeVolume(r)});
     nav.itemForPath(r)->setExpanded(true);
@@ -513,6 +522,11 @@ TEST(navtree_click_navigates_and_window_follows_the_pane) {
     Settings s;
     MainWindow w(&s);
     CHECK(!w.isDualPane());  // Explorer's layout on a first run
+    // The window's own volume scan reports the real disks once, off-thread.
+    // Waiting for it first keeps it from replacing the scratch volume below
+    // halfway through the case -- on macOS the real root then wins, and the
+    // scratch folder under /var, a hidden folder, is not in its tree.
+    CHECK(waitFor([&] { return !w.navPane()->volumeRoots().isEmpty(); }, 10000));
     w.navPane()->setVolumes({fakeVolume(r)});
 
     // The pane moves; the tree follows.
