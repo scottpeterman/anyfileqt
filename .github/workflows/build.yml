@@ -63,7 +63,7 @@ jobs:
             os: windows-2022
             qt_arch: win64_msvc2022_64
           - name: macOS arm64
-            os: macos-14
+            os: macos-15
             qt_arch: clang_64
 
     steps:
@@ -81,6 +81,18 @@ jobs:
           version: ${{ env.QT_VERSION }}
           arch: ${{ matrix.qt_arch }}
           cache: true
+
+      # libarchive and its codecs (cmake/ThirdParty.cmake) are built at
+      # configure time into a per-user cache; keeping that cache between runs
+      # saves rebuilding them. The key changes with the pinned versions.
+      - name: Cache third-party libraries
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/anyfileqt/thirdparty
+            ~/Library/Caches/anyfileqt/thirdparty
+            ~/AppData/Local/anyfileqt/thirdparty
+          key: thirdparty-${{ matrix.os }}-${{ hashFiles('cmake/ThirdParty.cmake', 'cmake/bzip2/CMakeLists.txt') }}
 
       # --- Linux ------------------------------------------------------------
       # The app tests run on the offscreen platform (ctest sets it), so no Xvfb.

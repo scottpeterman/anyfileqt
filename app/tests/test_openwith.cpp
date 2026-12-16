@@ -238,8 +238,9 @@ TEST(openwith_linux_lists_launches_and_sets_default) {
 
     QString err;
     CHECK(platform::openWith({a, b}, apps.value(0), &err));
-    CHECK(settle([&] { return fx::exists(out + "/my notes.txt") && fx::exists(out + "/todo.txt"); }));
-    CHECK_EQ(fx::get(out + "/my notes.txt"), QByteArray("A"));
+    // On the CONTENT, not on the files appearing: cp creates the file before
+    // it writes it, and a fast machine reads the empty file in between.
+    CHECK(settle([&] { return fx::get(out + "/my notes.txt") == "A" && fx::get(out + "/todo.txt") == "B"; }));
 
     // Always use Other: it is the default from now on, first in the list.
     CHECK(platform::setDefaultApp(a, apps.value(1), &err));
