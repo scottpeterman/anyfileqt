@@ -11,6 +11,8 @@
 #endif
 
 #include <QApplication>
+
+#include "app/aboutdialog.h"
 #include <QDir>
 #include <QFileInfo>
 
@@ -97,6 +99,11 @@ int main(int argc, char **argv) {
     QCoreApplication::setOrganizationName(QStringLiteral("anyfileqt"));
     QCoreApplication::setApplicationVersion(QStringLiteral(ANYFILE_VERSION));
     QApplication::setApplicationDisplayName(QStringLiteral("AnyFile"));
+#ifndef Q_OS_MACOS
+    // Title bars, the taskbar and Alt+Tab. Not on macOS, where it would
+    // replace the bundle's .icns in the Dock with the flat Linux artwork.
+    QApplication::setWindowIcon(anyfile::appIcon());
+#endif
 
     // --check: no window, no event loop, nothing written to the config
     // directory. It proves a STAGED tree starts, loads its own Qt and its

@@ -550,6 +550,11 @@ QString FilePane::newFolder() {
     return p;
 }
 
+void FilePane::selectAndRename(const QString &path) {
+    m_pendingRename = path;
+    selectPaths({path});
+}
+
 // --- view mode, hidden files, focus -----------------------------------------
 
 QAbstractItemView *FilePane::currentView() const {

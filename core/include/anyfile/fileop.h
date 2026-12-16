@@ -35,9 +35,14 @@
 #include <atomic>
 #include <optional>
 
+#include "anyfile/archive.h"
+
 namespace anyfile {
 
-enum class OpKind { Copy, Move, Trash, Delete };
+// Compress: sources go into one new archive in dest (a folder).
+// Extract: each source archive is unpacked into dest, or beside itself when
+// dest is empty.
+enum class OpKind { Copy, Move, Trash, Delete, Compress, Extract };
 
 enum class ConflictChoice { Replace, Skip, KeepBoth, Cancel };
 
@@ -74,8 +79,9 @@ struct JobResult {
 class FileJob : public QObject {
     Q_OBJECT
 public:
-    // dest is the destination DIRECTORY for Copy and Move, and ignored for
-    // Trash and Delete.
+    // dest is the destination DIRECTORY for Copy, Move, Compress and Extract
+    // (for Extract, empty means beside each archive), and ignored for Trash
+    // and Delete.
     FileJob(OpKind kind, const QStringList &sources, const QString &dest,
             QObject *parent = nullptr);
 
@@ -96,6 +102,16 @@ public:
     void answerConflict(ConflictChoice choice, bool applyToAll);
     void setDefaultConflictChoice(ConflictChoice choice) { m_defaultChoice = choice; }
 
+    // Compress. The name is without suffix; empty means defaultArchiveBase().
+    // A name already taken in the folder gets Explorer's " (2)".
+    void setArchiveFormat(ArchiveFormat f) { m_format = f; }
+    void setArchiveName(const QString &base) { m_archiveName = base; }
+    ArchiveFormat archiveFormat() const { return m_format; }
+    // Extract. Off (the default): an archive holding one item puts that item
+    // in the destination, and anything else goes into a folder named after
+    // the archive -- Archive Utility's rule. On: always into that folder.
+    void setExtractIntoFolder(bool always) { m_intoFolder = always; }
+
     // The read/write buffer for the portable copy loop. Only the tests change
     // it, to make a small file take many chunks.
     void setChunkSize(qint64 bytes) { m_chunk = bytes; }
@@ -113,6 +129,7 @@ private:
         QString rel;      // relative to the top item, '/'-separated; empty for the top
         bool isDir = false;
         bool isLink = false;
+        bool isSpecial = false;  // a pipe, socket or device: reported, never opened
         qint64 size = 0;
     };
     struct Top {
@@ -122,10 +139,14 @@ private:
     };
 
     bool scan();
-    void scanInto(Top &top, const QString &path, const QString &rel);
+    void scanInto(Top &top, const QString &root);
+    Entry classify(const QString &path, const QString &rel) const;
     void runCopyOrMove();
     void runTrash();
     void runDelete();
+    void runCompress();   // archiveops.cpp
+    void runExtract();    // archiveops.cpp
+    bool extractOne(const QString &archive, qint64 doneBefore);
 
     // false = the job was cancelled, stop everything.
     bool copyTop(const Top &top, const QString &target, QStringList *movedOk);
@@ -161,6 +182,10 @@ private:
     bool m_applyAll = false;
     std::optional<ConflictChoice> m_sticky;
     ConflictChoice m_defaultChoice = ConflictChoice::Skip;
+
+    ArchiveFormat m_format = ArchiveFormat::Zip;
+    QString m_archiveName;
+    bool m_intoFolder = false;
 };
 
 }  // namespace anyfile

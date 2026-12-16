@@ -5,6 +5,7 @@
 #include <QActionGroup>
 #include <QApplication>
 #include <QClipboard>
+#include <QFileDialog>
 #include <QCloseEvent>
 #include <QDir>
 #include <QFileInfo>
@@ -19,6 +20,7 @@
 #include <QToolBar>
 #include <QVBoxLayout>
 
+#include "anyfile/archive.h"
 #include "anyfile/clipboard.h"
 #include "anyfile/naming.h"
 #include "anyfile/operationqueue.h"
@@ -27,7 +29,10 @@
 #include "app/filepane.h"
 #include "app/icons.h"
 #include "app/navpane.h"
+#include "app/aboutdialog.h"
+#include "app/openwithdialog.h"
 #include "app/opspanel.h"
+#include "app/platform/openwith.h"
 #include "app/platform/platform.h"
 #include "app/propertiesdialog.h"
 #include "app/settings.h"
@@ -44,6 +49,8 @@ QString verbFor(OpKind k) {
     case OpKind::Move: return QObject::tr("moved");
     case OpKind::Trash: return QObject::tr("moved to the %1").arg(trashDisplayName());
     case OpKind::Delete: return QObject::tr("deleted");
+    case OpKind::Compress: return QObject::tr("compressed");
+    case OpKind::Extract: return QObject::tr("extracted");
     }
     return {};
 }
@@ -89,7 +96,9 @@ MainWindow::MainWindow(Settings *settings, QWidget *parent)
     for (FilePane *p : m_panes) {
         connect(p, &FilePane::activated, this, &MainWindow::setActive);
         connect(p, &FilePane::pathChanged, this, [this, p] {
-            if (p == m_active) updateActions();
+            if (p != m_active) return;
+            updateActions();
+            m_nav->revealPath(p->path());
         });
         connect(p, &FilePane::selectionChanged, this, [this, p] {
             if (p == m_active) updateActions();
@@ -104,6 +113,7 @@ MainWindow::MainWindow(Settings *settings, QWidget *parent)
         else
             m_active->focusView();
     });
+    connect(m_nav, &NavPane::dropRequested, this, &MainWindow::handleDrop);
     connect(m_volumes, &VolumeMonitor::volumesChanged, this,
             [this](const QList<VolumeInfo> &v) {
                 m_nav->setVolumes(v);
@@ -175,6 +185,10 @@ void MainWindow::createActions() {
                      st->standardIcon(QStyle::SP_BrowserReload), [this] { m_active->refresh(); });
 
     m_open = make(tr("Open"), {}, QIcon(), [this] { m_active->openSelected(); });
+    m_openWith = make(tr("Open with..."), {}, QIcon(), [this] { chooseOpenWith(); });
+    m_extractHere = make(tr("Extract here"), {}, QIcon(), [this] { extractSelection(false); });
+    m_compressZip = make(tr("Compress to ZIP file"), {}, QIcon(),
+                         [this] { compressSelection(ArchiveFormat::Zip); });
     m_newFolder = make(tr("New folder"), {K(Qt::CTRL | Qt::SHIFT | Qt::Key_N)},
                        glyphIcon(Glyph::NewFolder),
                        [this] { m_active->newFolder(); });
@@ -220,6 +234,7 @@ void MainWindow::createActions() {
 
     m_hidden = make(tr("Hidden items"), hiddenKeys, glyphIcon(Glyph::Hidden), [this](bool on) {
         for (FilePane *p : m_panes) p->setShowHidden(on);
+        m_nav->setShowHidden(on);
     });
     m_hidden->setCheckable(true);
     m_dual = make(tr("Dual pane"), {K(Qt::CTRL | Qt::Key_Backslash)}, glyphIcon(Glyph::Dual),
@@ -235,19 +250,19 @@ void MainWindow::createActions() {
                     [this] { m_active->focusSearch(); });
     m_quit = make(tr("Quit"), K::keyBindings(K::Quit), QIcon(), [this] { close(); });
     m_quit->setMenuRole(QAction::QuitRole);
-    m_about = make(tr("About AnyFile"), {}, QIcon(), [this] {
-        QMessageBox::about(
-            this, tr("About AnyFile"),
-            tr("<b>AnyFile</b> %1<br><br>A Windows-styled file manager for Linux, macOS "
-               "and Windows.<br><br>Qt %2<br>Licensed under the GNU GPL v3.")
-                .arg(QCoreApplication::applicationVersion(), QString::fromLatin1(qVersion())));
-    });
+    m_about = make(tr("About AnyFile"), {}, QIcon(), [this] { AboutDialog(this).exec(); });
     m_about->setMenuRole(QAction::AboutRole);
+    m_aboutQt = make(tr("About Qt"), {}, QIcon(), [this] { QMessageBox::aboutQt(this); });
+    m_aboutQt->setMenuRole(QAction::AboutQtRole);
 }
 
 void MainWindow::createMenus() {
     QMenu *file = menuBar()->addMenu(tr("&File"));
     file->addAction(m_open);
+    file->addAction(m_openWith);
+    file->addSeparator();
+    file->addAction(m_extractHere);
+    file->addAction(m_compressZip);
     file->addAction(m_newFolder);
     file->addSeparator();
     file->addAction(m_terminal);
@@ -291,6 +306,7 @@ void MainWindow::createMenus() {
 
     QMenu *help = menuBar()->addMenu(tr("&Help"));
     help->addAction(m_about);
+    help->addAction(m_aboutQt);
 }
 
 void MainWindow::createCommandBar() {
@@ -328,6 +344,9 @@ void MainWindow::updateActions() {
     m_forward->setEnabled(m_active->canGoForward());
     m_up->setEnabled(m_active->canGoUp());
     m_open->setEnabled(hasSel);
+    m_openWith->setEnabled(!openableSelection().isEmpty());
+    m_extractHere->setEnabled(real && !archiveSelection().isEmpty());
+    m_compressZip->setEnabled(real && hasSel);
     m_newFolder->setEnabled(real);
     m_cut->setEnabled(hasSel && real);
     m_copy->setEnabled(hasSel);
@@ -359,6 +378,7 @@ void MainWindow::setActive(FilePane *pane) {
     // The strip only means something when there is a choice of pane.
     for (FilePane *p : m_panes) p->setActive(p == pane && isDualPane());
     updateActions();
+    m_nav->revealPath(pane->path());
 }
 
 void MainWindow::setDualPane(bool dual) {
@@ -460,9 +480,22 @@ void MainWindow::onJobFinished(FileJob *job, const JobResult &result) {
     }
 
     if (!result.created.isEmpty()) {
-        const QString dest = cleaned(job->destination());
-        for (FilePane *p : m_panes)
-            if (cleaned(p->path()) == dest) p->selectPaths(result.created);
+        // Selected in every pane showing the folder it landed in -- for an
+        // extract beside the archive that is not job->destination(), which
+        // is empty.
+        for (FilePane *p : m_panes) {
+            QStringList here;
+            for (const QString &c : result.created)
+                if (cleaned(QFileInfo(c).absolutePath()) == cleaned(p->path())) here << c;
+            if (here.isEmpty()) continue;
+            // A new archive is named the way Explorer does it: selected, with
+            // its name open for editing.
+            if (job->kind() == OpKind::Compress && p == m_active && here.size() == 1 &&
+                !result.cancelled)
+                p->selectAndRename(here.first());
+            else
+                p->selectPaths(here);
+        }
     }
 
     if (!result.errors.isEmpty()) {
@@ -499,6 +532,99 @@ void MainWindow::showProperties() {
     dlg->show();
 }
 
+// --- compress and extract -------------------------------------------------------
+
+QStringList MainWindow::archiveSelection() const {
+    const QStringList sel = m_active ? m_active->selectedPaths() : QStringList();
+    for (const QString &p : sel)
+        if (!QFileInfo(p).isFile() || !isArchiveFile(p)) return {};
+    return sel;
+}
+
+void MainWindow::addArchiveActions(QMenu &m) {
+    if (m_active->path().isEmpty()) return;
+    const QStringList archives = archiveSelection();
+    if (!archives.isEmpty()) {
+        m.addAction(m_extractHere);
+        const QString to = archives.size() == 1
+                               ? tr("Extract to \"%1/\"").arg(archiveStem(QFileInfo(archives.first()).fileName()))
+                               : tr("Extract each to its own folder");
+        m.addAction(to, this, [this] { extractSelection(true); });
+        m.addAction(tr("Extract to..."), this, [this] {
+            const QString dir = QFileDialog::getExistingDirectory(this, tr("Extract to"), m_active->path());
+            if (!dir.isEmpty()) extractSelection(false, dir);
+        });
+    }
+    QMenu *c = m.addMenu(tr("Compress to"));
+    c->addAction(m_compressZip);
+    c->addAction(tr("tar.gz file"), this, [this] { compressSelection(ArchiveFormat::TarGz); });
+    c->addAction(tr("tar.xz file"), this, [this] { compressSelection(ArchiveFormat::TarXz); });
+    c->addAction(tr("tar.zst file"), this, [this] { compressSelection(ArchiveFormat::TarZst); });
+}
+
+void MainWindow::compressSelection(ArchiveFormat format) {
+    const QStringList sel = m_active->selectedPaths();
+    if (sel.isEmpty() || m_active->path().isEmpty()) return;
+    FileJob *job = startJob(OpKind::Compress, sel, m_active->path());
+    job->setArchiveFormat(format);
+}
+
+void MainWindow::extractSelection(bool intoFolder, const QString &dest) {
+    const QStringList archives = archiveSelection();
+    if (archives.isEmpty()) return;
+    FileJob *job = startJob(OpKind::Extract, archives, dest);
+    job->setExtractIntoFolder(intoFolder);
+}
+
+// --- open with ------------------------------------------------------------------
+
+QStringList MainWindow::openableSelection() const {
+    const QStringList sel = m_active ? m_active->selectedPaths() : QStringList();
+    for (const QString &p : sel) {
+        const QFileInfo fi(p);
+#ifdef Q_OS_MACOS
+        if (fi.isDir() && !fi.isBundle()) return {};
+#else
+        if (fi.isDir()) return {};
+#endif
+    }
+    return sel;
+}
+
+void MainWindow::fillOpenWithMenu(QMenu *menu) {
+    menu->clear();
+    const QStringList paths = openableSelection();
+    const QList<platform::AppInfo> apps = platform::appsForFiles(paths);
+    for (const platform::AppInfo &app : apps) {
+        QAction *a = menu->addAction(platform::appIcon(app),
+                                     app.isDefault ? tr("%1 (default)").arg(app.name) : app.name);
+        connect(a, &QAction::triggered, this, [this, paths, app] {
+            QString err;
+            if (!platform::openWith(paths, app, &err)) showError(err);
+        });
+        if (app.isDefault && apps.size() > 1) menu->addSeparator();
+    }
+    if (!apps.isEmpty()) menu->addSeparator();
+    menu->addAction(tr("Choose another app..."), this, [this] { chooseOpenWith(); });
+}
+
+void MainWindow::chooseOpenWith() {
+    const QStringList paths = openableSelection();
+    if (paths.isEmpty()) return;
+    // Windows: the shell's own dialog, which alone may change a default.
+    if (platform::showNativeChooser(this, paths.first())) return;
+
+    OpenWithDialog dlg(paths, this);
+    if (dlg.exec() != QDialog::Accepted) return;
+    const platform::AppInfo app = dlg.chosen();
+    if (app.id.isEmpty()) return;
+    QString err;
+    if (dlg.alwaysUse() && !platform::setDefaultApp(paths.first(), app, &err)) {
+        showError(tr("%1 could not be made the default: %2").arg(app.name, err));
+    }
+    if (!platform::openWith(paths, app, &err)) showError(err);
+}
+
 // --- menus, errors, lifetime ----------------------------------------------------
 
 void MainWindow::showContextMenu(const QPoint &globalPos) {
@@ -506,6 +632,14 @@ void MainWindow::showContextMenu(const QPoint &globalPos) {
     QMenu m(this);
     if (!m_active->selectedPaths().isEmpty()) {
         m.addAction(m_open);
+        if (!openableSelection().isEmpty()) {
+            // Filled when it opens, so the registry is only asked about files
+            // someone actually right-clicked.
+            QMenu *with = m.addMenu(tr("Open with"));
+            connect(with, &QMenu::aboutToShow, this, [this, with] { fillOpenWithMenu(with); });
+        }
+        m.addSeparator();
+        addArchiveActions(m);
         m.addSeparator();
         m.addAction(m_cut);
         m.addAction(m_copy);
@@ -553,6 +687,7 @@ void MainWindow::restoreSettings() {
     const bool hidden = s.value(QStringLiteral("view/hidden"), false).toBool();
     m_hidden->setChecked(hidden);
     for (FilePane *p : m_panes) p->setShowHidden(hidden);
+    m_nav->setShowHidden(hidden);
 
     for (int i = 0; i < 2; ++i) {
         const QString key = QStringLiteral("pane%1/").arg(i);
@@ -568,7 +703,9 @@ void MainWindow::restoreSettings() {
                            : FilePane::ViewMode::Details);
         p->restoreHeaderState(s.value(key + QStringLiteral("header")).toByteArray());
     }
-    setDualPane(s.value(QStringLiteral("layout/dual"), true).toBool());
+    // Explorer's layout -- the folder tree and one pane -- unless dual pane
+    // was chosen before.
+    setDualPane(s.value(QStringLiteral("layout/dual"), false).toBool());
 }
 
 void MainWindow::saveSettings() {

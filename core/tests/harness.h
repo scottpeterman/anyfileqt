@@ -52,6 +52,14 @@ inline void print(std::ostream &os, const QString &v) {
 inline void print(std::ostream &os, const QStringList &v) {
     os << '[' << v.join(QStringLiteral(", ")).toStdString() << ']';
 }
+inline void print(std::ostream &os, const QList<QStringList> &v) {
+    os << '[';
+    for (qsizetype i = 0; i < v.size(); ++i) {
+        if (i) os << ", ";
+        print(os, v.at(i));
+    }
+    os << ']';
+}
 inline void print(std::ostream &os, const QByteArray &v) {
     os << '"' << v.toStdString() << '"';
 }

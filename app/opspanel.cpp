@@ -110,7 +110,8 @@ void OperationsPanel::onProgress(const JobProgress &p) {
     m_bar->setRange(0, 1000);
 
     const bool byBytes = p.bytesTotal > 0 &&
-                         (m_job->kind() == OpKind::Copy || m_job->kind() == OpKind::Move);
+                         (m_job->kind() == OpKind::Copy || m_job->kind() == OpKind::Move ||
+                          m_job->kind() == OpKind::Compress || m_job->kind() == OpKind::Extract);
     if (byBytes) {
         const qint64 done = qMin(p.bytesDone, p.bytesTotal);
         m_bar->setValue(int(done * 1000 / p.bytesTotal));

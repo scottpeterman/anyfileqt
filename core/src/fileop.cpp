@@ -1,6 +1,7 @@
 // core/src/fileop.cpp
 #include "anyfile/fileop.h"
 
+#include <QCryptographicHash>
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
@@ -14,6 +15,8 @@
 #include <windows.h>
 #else
 #include <climits>
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -22,6 +25,7 @@
 #endif
 
 #include "anyfile/naming.h"
+#include "fileop_p.h"
 
 namespace anyfile {
 
@@ -83,6 +87,77 @@ bool removeFile(const QString &path) {
     return QFile::remove(path);
 }
 
+// For removing the SOURCE side of a delete or a move. A folder the owner has
+// made read-only (Go's module cache is a whole tree of 0555 folders) refuses
+// to give up its entries, even to its owner. Retry once with the parent made
+// owner-writable. Never used on the destination side: a copy does not change
+// the permissions of folders it did not create.
+bool withWritableParent(const QString &path, bool (*op)(const QString &)) {
+    if (op(path)) return true;
+#ifdef Q_OS_WIN
+    return false;
+#else
+    const QString parent = QFileInfo(path).absolutePath();
+    const QFileInfo pfi(parent);
+    if (pfi.permissions() & QFileDevice::WriteOwner) return false;  // not the cause
+    if (!QFile::setPermissions(parent, pfi.permissions() | QFileDevice::WriteOwner))
+        return false;
+    return op(path);
+#endif
+}
+
+bool removeDirOnly(const QString &path) { return QDir().rmdir(path); }
+bool removeLinkOnly(const QString &path) {
+#ifdef Q_OS_WIN
+    return QDir().rmdir(path);  // a junction or directory symlink
+#else
+    return QFile::remove(path);
+#endif
+}
+
+}  // namespace
+
+// The temporary name a file is written under. Normally ".~name.anyfile-part";
+// for a name already near the 255-byte limit that would be too long to
+// create, so a short hash of the name stands in for it. Shared with
+// archiveops.cpp through fileop_p.h.
+QString detail::partName(const QString &fileName) {
+    const QString p = QStringLiteral(".~%1.anyfile-part").arg(fileName);
+    if (QFile::encodeName(p).size() <= 255) return p;
+    const QByteArray h =
+        QCryptographicHash::hash(fileName.toUtf8(), QCryptographicHash::Sha1).toHex().left(16);
+    return QStringLiteral(".~%1.anyfile-part").arg(QString::fromLatin1(h));
+}
+
+namespace {
+
+// A folder's own metadata, applied after everything inside it has been
+// written: creating an entry moves a folder's mtime, and a 0555 folder takes
+// no new entries. Only for folders this job created.
+void copyDirMetadata(const QString &src, const QString &dst) {
+#ifdef Q_OS_WIN
+    Q_UNUSED(src);
+    Q_UNUSED(dst);
+#else
+    struct stat st;
+    const QByteArray s = QFile::encodeName(src);
+    const QByteArray d = QFile::encodeName(dst);
+    if (::stat(s.constData(), &st) != 0) return;
+#ifdef Q_OS_MACOS
+    // Finder tags and comments on folders are xattrs. Before the mode, while
+    // the folder is still writable.
+    copyfile(s.constData(), d.constData(), nullptr, COPYFILE_ACL | COPYFILE_XATTR);
+#endif
+    ::chmod(d.constData(), st.st_mode & 07777);
+#ifdef Q_OS_MACOS
+    const struct timespec ts[2] = {st.st_atimespec, st.st_mtimespec};
+#else
+    const struct timespec ts[2] = {st.st_atim, st.st_mtim};
+#endif
+    ::utimensat(AT_FDCWD, d.constData(), ts, 0);
+#endif
+}
+
 #ifdef Q_OS_WIN
 // A directory that is a reparse point is a symlink or a junction. Recursing
 // into one copies or deletes whatever it points at, which for a junction like
@@ -140,6 +215,8 @@ QString FileJob::description() const {
     case OpKind::Trash:
         return QStringLiteral("Moving %1 to the %2").arg(what, trashDisplayName());
     case OpKind::Delete: return QStringLiteral("Deleting %1").arg(what);
+    case OpKind::Compress: return QStringLiteral("Compressing %1").arg(what);
+    case OpKind::Extract: return QStringLiteral("Extracting %1").arg(what);
     }
     return {};
 }
@@ -235,6 +312,10 @@ void FileJob::run() {
         // large tree first only to count what is about to be renamed in one
         // call is the slowest possible way to do it.
         runTrash();
+    } else if (m_kind == OpKind::Extract) {
+        // No scan either: an archive's contents are only known by reading
+        // it, and progress is through the archive file instead.
+        runExtract();
     } else {
         m_progress.phase = JobProgress::Scanning;
         emitProgress(true);
@@ -243,6 +324,8 @@ void FileJob::run() {
             emitProgress(true);
             if (m_kind == OpKind::Delete)
                 runDelete();
+            else if (m_kind == OpKind::Compress)
+                runCompress();
             else
                 runCopyOrMove();
         }
@@ -268,53 +351,72 @@ bool FileJob::scan() {
         }
         Top top;
         top.source = src;
-        scanInto(top, src, QString());
+        scanInto(top, src);
         m_progress.bytesTotal += top.bytes;
         m_tops.append(top);
     }
     return !m_cancel.load();
 }
 
-void FileJob::scanInto(Top &top, const QString &path, const QString &rel) {
-    const QFileInfo fi(path);
+FileJob::Entry FileJob::classify(const QString &path, const QString &rel) const {
     Entry e;
     e.source = path;
     e.rel = rel;
-
 #ifdef Q_OS_WIN
+    const QFileInfo fi(path);
     // .lnk shortcuts are ordinary files on Windows and are copied as bytes.
     // Directory symlinks and junctions are the links that matter.
     e.isLink = fi.isDir() && isReparseDir(path);
+    e.isDir = !e.isLink && fi.isDir();
+    if (!e.isDir && !e.isLink) e.size = fi.size();
 #else
-    e.isLink = fi.isSymLink();
-#endif
-
-    ++m_progress.itemsTotal;
-    if (e.isLink) {
-        top.entries.append(e);
-        return;
+    // lstat rather than QFileInfo: a FIFO has to be recognised as one. Opened
+    // for reading, it blocks until something writes to it, which for a pipe
+    // left in a tree is forever.
+    struct stat st;
+    if (::lstat(QFile::encodeName(path).constData(), &st) != 0) {
+        e.isSpecial = true;  // vanished since its folder was listed
+        return e;
     }
-    if (fi.isDir()) {
-        e.isDir = true;
+    e.isLink = S_ISLNK(st.st_mode);
+    e.isDir = S_ISDIR(st.st_mode);
+    e.isSpecial = !e.isLink && !e.isDir && !S_ISREG(st.st_mode);
+    if (S_ISREG(st.st_mode)) e.size = qint64(st.st_size);
+#endif
+    return e;
+}
+
+void FileJob::scanInto(Top &top, const QString &root) {
+    // Iterative, depth-first, pre-order: a folder comes before its contents
+    // and siblings stay in name order. Not recursive, because this runs on a
+    // worker thread and macOS gives those 512 KB of stack.
+    struct Pending {
+        QString path;
+        QString rel;
+    };
+    QList<Pending> stack{{root, QString()}};
+    while (!stack.isEmpty()) {
+        if (m_cancel.load()) return;
+        const Pending p = stack.takeLast();
+        const Entry e = classify(p.path, p.rel);
+        ++m_progress.itemsTotal;
         top.entries.append(e);
-        if (!fi.isReadable()) {
-            addError(path, QStringLiteral("The folder could not be read"));
-            return;
+        top.bytes += e.size;
+        if (!e.isDir) continue;
+
+        if (!QFileInfo(p.path).isReadable()) {
+            addError(p.path, QStringLiteral("The folder could not be read"));
+            continue;
         }
-        const QFileInfoList kids = QDir(path).entryInfoList(
-            QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden | QDir::System,
-            QDir::Name);
-        for (const QFileInfo &k : kids) {
-            if (m_cancel.load()) return;
-            scanInto(top, k.absoluteFilePath(),
-                     rel.isEmpty() ? k.fileName() : rel + QLatin1Char('/') + k.fileName());
+        const QStringList kids = QDir(p.path).entryList(
+            QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden | QDir::System, QDir::Name);
+        for (qsizetype i = kids.size() - 1; i >= 0; --i) {
+            const QString &k = kids.at(i);
+            stack.append({p.path + QLatin1Char('/') + k,
+                          p.rel.isEmpty() ? k : p.rel + QLatin1Char('/') + k});
         }
         emitProgress(false);
-        return;
     }
-    e.size = fi.size();
-    top.bytes += e.size;
-    top.entries.append(e);
 }
 
 // --- copy and move ----------------------------------------------------------
@@ -378,13 +480,13 @@ void FileJob::runCopyOrMove() {
             // it -- rmdir fails on a folder that is not empty, which is the
             // behaviour wanted, so its failure is not reported.
             for (const QString &f : movedOk) {
-                if (!removeFile(f))
+                if (!withWritableParent(f, &removeFile))
                     addError(f, QStringLiteral(
                                     "Copied, but the original could not be removed"));
             }
             for (qsizetype i = top.entries.size() - 1; i >= 0; --i) {
                 const Entry &e = top.entries.at(i);
-                if (e.isDir) QDir().rmdir(e.source);
+                if (e.isDir) withWritableParent(e.source, &removeDirOnly);
             }
         }
     }
@@ -395,6 +497,7 @@ bool FileJob::copyTop(const Top &top, const QString &target, QStringList *movedO
     QString topWritten;
     QString skipRel;   // a folder that could not be created; its contents are skipped
     bool skipAll = false;
+    QList<QPair<QString, QString>> madeDirs;  // (source, destination), pre-order
 
     for (const Entry &e : top.entries) {
         if (!checkpoint()) return false;
@@ -416,9 +519,13 @@ bool FileJob::copyTop(const Top &top, const QString &target, QStringList *movedO
                 addError(e.source,
                          QStringLiteral("A file with this name already exists in the destination"));
                 ok = false;
-            } else if (!dfi.exists() && !QDir().mkpath(dst)) {
-                addError(e.source, QStringLiteral("The folder could not be created"));
-                ok = false;
+            } else if (!dfi.exists()) {
+                if (QDir().mkpath(dst)) {
+                    madeDirs.append({e.source, dst});
+                } else {
+                    addError(e.source, QStringLiteral("The folder could not be created"));
+                    ok = false;
+                }
             }
             if (!ok) {
                 if (e.rel.isEmpty())
@@ -429,6 +536,13 @@ bool FileJob::copyTop(const Top &top, const QString &target, QStringList *movedO
             if (ok && e.rel.isEmpty()) topWritten = dst;
             ++m_progress.itemsDone;
             emitProgress(false);
+            continue;
+        }
+
+        if (e.isSpecial) {
+            addError(e.source,
+                     QStringLiteral("Skipped: pipes, sockets and devices are not copied"));
+            ++m_progress.itemsDone;
             continue;
         }
 
@@ -443,6 +557,11 @@ bool FileJob::copyTop(const Top &top, const QString &target, QStringList *movedO
         ++m_progress.itemsDone;
         emitProgress(false);
     }
+
+    // Deepest first. Not on cancel: the next attempt merges into these
+    // folders, and a cancelled job should stop rather than tidy up.
+    for (qsizetype i = madeDirs.size() - 1; i >= 0; --i)
+        copyDirMetadata(madeDirs.at(i).first, madeDirs.at(i).second);
 
     // "Created" means new in the destination: a merge into a folder that was
     // already there is not reported, a Keep-both rename of a top-level file is.
@@ -492,8 +611,7 @@ FileJob::FileOutcome FileJob::copyOneFile(const Entry &e, const QString &target,
     // and Replace never destroys the existing file before the new one is
     // complete -- copying straight onto it would leave half of each.
     const QFileInfo dfi(dst);
-    const QString tmp = QDir(dfi.absolutePath())
-                            .filePath(QStringLiteral(".~%1.anyfile-part").arg(dfi.fileName()));
+    const QString tmp = QDir(dfi.absolutePath()).filePath(detail::partName(dfi.fileName()));
     if (pathExists(tmp)) removeFile(tmp);
 
     const FileOutcome o = writeFile(e.source, tmp, e.size);
@@ -592,22 +710,41 @@ FileJob::FileOutcome FileJob::writeFile(const QString &src, const QString &tmp, 
         addError(src, QStringLiteral("Write failed: ") + out.errorString());
         return FileOutcome::Failed;
     }
-    out.setPermissions(in.permissions());
-    // Set while the file is still open and after the last write; any write
-    // after this would move the time again.
-    out.setFileTime(QFileInfo(src).lastModified(), QFileDevice::FileModificationTime);
-    out.close();
-
 #ifdef Q_OS_MACOS
     // Extended attributes and ACLs: Finder tags, the comment field, and
     // com.apple.quarantine. Dropping quarantine is not cosmetic -- an app
     // downloaded from the web and copied with a plain read/write loop loses
-    // the flag that makes Gatekeeper check it on first launch. Failure is not
-    // fatal: exFAT and most network shares take no xattrs, and the data is
-    // already there.
-    copyfile(QFile::encodeName(src).constData(), QFile::encodeName(tmp).constData(),
-             nullptr, COPYFILE_SECURITY | COPYFILE_XATTR | COPYFILE_STAT);
+    // the flag that makes Gatekeeper check it on first launch.
+    //
+    // On the open descriptors, before the mode is set: a read-only source
+    // would otherwise make the copy read-only first and its xattrs could not
+    // be written. Not COPYFILE_STAT: that carries BSD flags too, and a
+    // Finder-locked (uchg) temporary file cannot be renamed into place. Mode
+    // and times are set below. Failure is not fatal: exFAT and most network
+    // shares take no xattrs, and the data is already there.
+    fcopyfile(in.handle(), out.handle(), nullptr, COPYFILE_ACL | COPYFILE_XATTR);
 #endif
+    // The mode bits themselves, from stat. QFile::permissions() mixes in the
+    // *User flags, which say what this process may do rather than what the
+    // mode is, and setPermissions() maps them back onto the owner bits -- so a
+    // read-only file the process can write anyway (as root, or through its
+    // group or an ACL) would come out writable. setuid/setgid are not carried
+    // onto copies of files.
+    {
+        struct stat st;
+        if (::fstat(in.handle(), &st) == 0) ::fchmod(out.handle(), st.st_mode & 0777);
+    }
+    // Set while the file is still open and after the last write; any write
+    // after this would move the time again.
+    out.setFileTime(QFileInfo(src).lastModified(), QFileDevice::FileModificationTime);
+    // close() is where NFS and SMB report a write that failed on the server
+    // (quota, disk full). A successful close clears the errors from the two
+    // calls above, which are allowed to fail on filesystems without modes.
+    out.close();
+    if (out.error() != QFileDevice::NoError) {
+        addError(src, QStringLiteral("Write failed: ") + out.errorString());
+        return FileOutcome::Failed;
+    }
     return FileOutcome::Done;
 #endif
 }
@@ -716,17 +853,14 @@ void FileJob::runDelete() {
                     ++m_progress.itemsDone;
                     continue;
                 }
-                ok = QDir().rmdir(e.source);
+                ok = withWritableParent(e.source, &removeDirOnly);
             } else if (e.isLink) {
-#ifdef Q_OS_WIN
-                // A junction or directory symlink: RemoveDirectory removes the
-                // link and leaves what it points at alone.
-                ok = QDir().rmdir(e.source);
-#else
-                ok = QFile::remove(e.source);
-#endif
+                // On Windows a junction or directory symlink: RemoveDirectory
+                // removes the link and leaves what it points at alone.
+                ok = withWritableParent(e.source, &removeLinkOnly);
             } else {
-                ok = removeFile(e.source);
+                // Pipes and sockets too: unlinking one never opens it.
+                ok = withWritableParent(e.source, &removeFile);
                 m_progress.bytesDone += e.size;
             }
             if (!ok) {

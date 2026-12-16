@@ -15,11 +15,19 @@ cmake_minimum_required(VERSION 3.21)
 # configuring and "tapi error: malformed file". No-op off macOS.
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/MacSdk.cmake)
 
-project(anyfileqt VERSION 0.1.3 LANGUAGES CXX)
+project(anyfileqt VERSION 0.1.4 LANGUAGES CXX)
+# Objective-C++ for the Launch Services calls (app/platform/openwith_mac.mm).
+# Here rather than in app/: CMake wants a language enabled in the directory
+# common to every target that compiles or links it.
+if(APPLE)
+    enable_language(OBJCXX)
+endif()
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_OBJCXX_STANDARD 17)
+set(CMAKE_OBJCXX_STANDARD_REQUIRED ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
@@ -43,6 +51,10 @@ get_filename_component(_qt_prefix "${Qt6_DIR}/../../.." ABSOLUTE)
 message(STATUS "Qt ${Qt6_VERSION}")
 message(STATUS "  prefix: ${_qt_prefix}")
 message(STATUS "  QtCore: ${_qtcore_loc}")
+
+# libarchive and its codecs, as anyfile::archive. See the file for where they
+# are built and why at configure time.
+include(cmake/ThirdParty.cmake)
 
 add_subdirectory(core)
 

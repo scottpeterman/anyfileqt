@@ -5,6 +5,8 @@
 //
 //   QT_QPA_PLATFORM=offscreen anyfile_app_tests [substr]
 #include <QApplication>
+
+#include <cstdio>
 #include <QElapsedTimer>
 #include <QFileSystemModel>
 #include <QHash>
@@ -22,6 +24,7 @@
 #include "app/dropaction.h"
 #include "app/filepane.h"
 #include "app/fsproxy.h"
+#include "app/aboutdialog.h"
 #include "app/mainwindow.h"
 #include "app/navpane.h"
 #include "app/opspanel.h"
@@ -398,6 +401,232 @@ TEST(window_restores_home_when_saved_folder_is_gone) {
     Settings s;
     MainWindow w(&s);
     CHECK_EQ(w.pane(0)->path(), QDir::cleanPath(QDir::homePath()));
+}
+
+// --- the folder tree ------------------------------------------------------------
+
+namespace {
+
+// A NavPane whose only volume is a scratch folder, so the tests see a tree
+// they built rather than the machine's.
+VolumeInfo fakeVolume(const QString &root) {
+    VolumeInfo v;
+    v.root = QDir::cleanPath(root);
+    v.name = QStringLiteral("Scratch");
+    v.fsType = QStringLiteral("ext4");
+    return v;
+}
+
+}  // namespace
+
+TEST(navtree_reveal_expands_down_to_the_folder) {
+    QTemporaryDir t;
+    const QString r = QDir::cleanPath(t.path());
+    QDir().mkpath(r + "/a/b/c");
+    QDir().mkpath(r + "/a/b2");
+    QDir().mkpath(r + "/z");
+    NavPane nav;
+    nav.setVolumes({fakeVolume(r)});
+    nav.revealPath(r + "/a/b/c");
+    CHECK(waitFor([&] { return nav.currentPath() == r + "/a/b/c"; }));
+    CHECK_EQ(nav.childNames(nav.itemForPath(r)), (QStringList{"a", "z"}));
+    CHECK_EQ(nav.childNames(nav.itemForPath(r + "/a")), (QStringList{"b", "b2"}));
+    // Look-ahead: c and b2 have no subfolders, so no arrow and no rows.
+    CHECK_EQ(nav.itemForPath(r + "/a/b/c")->childCount(), 0);
+    CHECK_EQ(nav.itemForPath(r + "/a/b2")->childCount(), 0);
+    // z was never opened: one placeholder row at most, no listing.
+    CHECK_EQ(nav.childNames(nav.itemForPath(r + "/z")), QStringList());
+}
+
+TEST(navtree_sorts_naturally_and_skips_files) {
+    QTemporaryDir t;
+    const QString r = QDir::cleanPath(t.path());
+    QDir().mkpath(r + "/dir10");
+    QDir().mkpath(r + "/dir2");
+    QDir().mkpath(r + "/Dir1");
+    fx::put(r + "/file.txt", "f");
+    NavPane nav;
+    nav.setVolumes({fakeVolume(r)});
+    nav.itemForPath(r)->setExpanded(true);
+    CHECK(waitFor([&] { return nav.childNames(nav.itemForPath(r)).size() == 3; }));
+    CHECK_EQ(nav.childNames(nav.itemForPath(r)), (QStringList{"Dir1", "dir2", "dir10"}));
+}
+
+TEST(navtree_follows_changes_without_collapsing) {
+    QTemporaryDir t;
+    const QString r = QDir::cleanPath(t.path());
+    QDir().mkpath(r + "/keep/inner");
+    QDir().mkpath(r + "/gone");
+    NavPane nav;
+    nav.setVolumes({fakeVolume(r)});
+    nav.revealPath(r + "/keep/inner");
+    CHECK(waitFor([&] { return nav.currentPath() == r + "/keep/inner"; }));
+
+    QDir().mkpath(r + "/new");
+    QDir(r).rmdir("gone");
+    CHECK(waitFor([&] { return nav.childNames(nav.itemForPath(r)) == QStringList{"keep", "new"}; }));
+    CHECK(nav.itemForPath(r + "/keep")->isExpanded());
+    CHECK_EQ(nav.currentPath(), r + "/keep/inner");
+
+    // A closed folder that gains its first subfolder is not watched; it gets
+    // its arrow when it is clicked.
+    QDir().mkpath(r + "/new/sub");
+    emit nav.itemClicked(nav.itemForPath(r + "/new"), 0);
+    CHECK(waitFor([&] { return nav.itemForPath(r + "/new")->childCount() == 1; }));
+}
+
+TEST(navtree_hidden_toggle) {
+    QTemporaryDir t;
+    const QString r = QDir::cleanPath(t.path());
+    QDir().mkpath(r + "/.secret");
+    QDir().mkpath(r + "/plain");
+    NavPane nav;
+    nav.setVolumes({fakeVolume(r)});
+    nav.itemForPath(r)->setExpanded(true);
+    CHECK(waitFor([&] { return nav.childNames(nav.itemForPath(r)) == QStringList{"plain"}; }));
+    nav.setShowHidden(true);
+    CHECK(waitFor([&] {
+        return nav.childNames(nav.itemForPath(r)) == QStringList{".secret", "plain"};
+    }));
+}
+
+TEST(navtree_volume_change_keeps_open_rows) {
+    QTemporaryDir t, u;
+    const QString r = QDir::cleanPath(t.path());
+    QDir().mkpath(r + "/a/b");
+    NavPane nav;
+    nav.setVolumes({fakeVolume(r)});
+    nav.revealPath(r + "/a/b");
+    CHECK(waitFor([&] { return nav.currentPath() == r + "/a/b"; }));
+    nav.setVolumes({fakeVolume(r), fakeVolume(u.path())});  // a stick arrives
+    CHECK(nav.itemForPath(r + "/a") && nav.itemForPath(r + "/a")->isExpanded());
+    CHECK_EQ(nav.currentPath(), r + "/a/b");  // synchronously: nothing relisted
+    CHECK(nav.isIdle());
+    CHECK_EQ(nav.volumeRoots(), (QStringList{r, QDir::cleanPath(u.path())}));
+}
+
+TEST(navtree_click_navigates_and_window_follows_the_pane) {
+    QTemporaryDir cfg, t;
+    qputenv("ANYFILEQT_CONFIG_DIR", cfg.path().toLocal8Bit());
+    const QString r = QDir::cleanPath(t.path());
+    QDir().mkpath(r + "/one/two");
+    Settings s;
+    MainWindow w(&s);
+    CHECK(!w.isDualPane());  // Explorer's layout on a first run
+    w.navPane()->setVolumes({fakeVolume(r)});
+
+    // The pane moves; the tree follows.
+    CHECK(w.activePane()->setPath(r + "/one/two"));
+    CHECK(waitFor([&] { return w.navPane()->currentPath() == r + "/one/two"; }));
+
+    // The tree is clicked; the pane follows.
+    emit w.navPane()->itemClicked(w.navPane()->itemForPath(r + "/one"), 0);
+    CHECK_EQ(w.activePane()->path(), r + "/one");
+    CHECK_EQ(w.navPane()->currentPath(), r + "/one");
+}
+
+TEST(navtree_a_stalled_look_ahead_does_not_hold_up_the_names) {
+    QTemporaryDir t;
+    const QString r = QDir::cleanPath(t.path());
+    QDir().mkpath(r + "/Desktop/inner");
+    QDir().mkpath(r + "/Documents");
+    NavPane::setLookAheadDelayForTests(3000);
+    NavPane nav;
+    nav.setVolumes({fakeVolume(r)});
+    nav.revealPath(r + "/Documents");
+    QElapsedTimer w;
+    w.start();
+    CHECK(waitFor([&] { return nav.currentPath() == r + "/Documents"; }, 1500));
+    CHECK(w.elapsed() < 1500);
+    CHECK(!nav.isIdle());  // the look-ahead is still out
+    NavPane::setLookAheadDelayForTests(0);
+    CHECK(waitFor([&] { return nav.isIdle(); }, 6000));
+    // Then the arrows settle: Documents has no subfolders, Desktop does.
+    CHECK_EQ(nav.itemForPath(r + "/Documents")->childCount(), 0);
+    CHECK(nav.itemForPath(r + "/Desktop")->childCount() > 0);
+}
+
+TEST(navtree_unreadable_folder_shows_no_rows) {
+    QTemporaryDir t;
+    const QString r = QDir::cleanPath(t.path());
+    QDir().mkpath(r + "/locked/inside");
+    QFile::setPermissions(r + "/locked", QFileDevice::Permissions());
+    NavPane nav;
+    nav.setVolumes({fakeVolume(r)});
+    nav.revealPath(r + "/locked");
+    CHECK(waitFor([&] { return nav.currentPath() == r + "/locked"; }));
+    nav.itemForPath(r + "/locked")->setExpanded(true);
+    CHECK(waitFor([&] { return nav.isIdle(); }));
+    QFile::setPermissions(r + "/locked", QFileDevice::ReadOwner | QFileDevice::WriteOwner |
+                                             QFileDevice::ExeOwner);
+    // As root the folder is readable whatever its mode; elsewhere it is empty.
+    CHECK(nav.childNames(nav.itemForPath(r + "/locked")).size() <= 1);
+}
+
+// --- compress and extract from the window ---------------------------------------
+
+namespace {
+
+QAction *actionNamed(QWidget *w, const QString &text) {
+    for (QAction *a : w->actions())
+        if (a->text() == text) return a;
+    return nullptr;
+}
+
+}  // namespace
+
+TEST(window_compress_then_extract_through_the_queue) {
+    QTemporaryDir cfg, t;
+    qputenv("ANYFILEQT_CONFIG_DIR", cfg.path().toLocal8Bit());
+    const QString r = QDir::cleanPath(t.path());
+    fx::put(r + "/site/index.html", "<p>hi</p>");
+    fx::put(r + "/site/css/app.css", "p{}");
+    Settings s;
+    MainWindow w(&s);
+    FilePane *p = w.activePane();
+    CHECK(p->setPath(r));
+    CHECK(waitFor([&] { return p->visibleNames().contains("site"); }));
+    p->selectPaths({r + "/site"});
+    CHECK(waitFor([&] { return p->selectedPaths() == QStringList{r + "/site"}; }));
+
+    QAction *zip = actionNamed(&w, "Compress to ZIP file");
+    CHECK(zip && zip->isEnabled());
+    zip->trigger();
+    CHECK(waitFor([&] { return !w.queue()->isBusy() && fx::exists(r + "/site.zip"); }));
+    // The new archive is selected, as Explorer leaves it.
+    CHECK(waitFor([&] { return p->selectedPaths() == QStringList{r + "/site.zip"}; }));
+
+    QAction *here = actionNamed(&w, "Extract here");
+    CHECK(here && here->isEnabled());
+    here->trigger();
+    // One folder at the top, and "site" is taken: "site (2)".
+    CHECK(waitFor([&] { return !w.queue()->isBusy() && fx::exists(r + "/site (2)/css/app.css"); }));
+    CHECK_EQ(fx::get(r + "/site (2)/index.html"), QByteArray("<p>hi</p>"));
+    CHECK(waitFor([&] { return p->selectedPaths() == QStringList{r + "/site (2)"}; }));
+}
+
+// --- about and licenses ---------------------------------------------------------
+
+TEST(about_shows_qt_and_every_license_is_compiled_in) {
+    AboutDialog about;
+    CHECK(about.hasQtLogo());  // Qt's own logo, from QtWidgets' resources
+    // The app icon, compiled in at every size it is drawn at.
+    const QIcon icon = appIcon();
+    CHECK(!icon.isNull());
+    CHECK_EQ(icon.availableSizes().size(), 8);
+    CHECK_EQ(icon.pixmap(16, 16).width(), 16);
+    LicensesDialog lic;
+    const QStringList titles = lic.titles();
+    CHECK_EQ(titles.size(), 8);
+    // Each one there, and the right text under the right title.
+    const QStringList marks = {"libarchive 3.8.11", "GNU GENERAL PUBLIC LICENSE", "GNU LESSER GENERAL PUBLIC LICENSE",
+                               "Tim Kientzle", "Jean-loup Gailly", "Julian Seward", "with or without fee is hereby granted", "Meta Platforms"};
+    for (int i = 0; i < titles.size(); ++i) {
+        const QString text = lic.textFor(i);
+        if (!text.contains(marks.at(i), Qt::CaseInsensitive))
+            std::fprintf(stderr, "  %s lacks \"%s\"\n", qPrintable(titles.at(i)), qPrintable(marks.at(i)));
+        CHECK(text.contains(marks.at(i), Qt::CaseInsensitive));
+    }
 }
 
 int main(int argc, char **argv) {

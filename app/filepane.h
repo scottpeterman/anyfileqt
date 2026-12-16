@@ -59,6 +59,9 @@ public:
     // Creates "New folder" (or "New folder (2)", ...), selects it and opens
     // its name for editing. Returns the path, or empty on failure.
     QString newFolder();
+    // Selects path once the model has it, then opens its name for editing:
+    // what Explorer does with an archive it has just made.
+    void selectAndRename(const QString &path);
     void openSelected();
 
     void setViewMode(ViewMode mode);

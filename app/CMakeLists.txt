@@ -18,7 +18,53 @@ add_library(anyfile_app STATIC
     icons.cpp           icons.h
     propertiesdialog.cpp propertiesdialog.h
     platform/platform.cpp platform/platform.h
+    platform/openwith.h
+    platform/xdgapps.cpp  platform/xdgapps.h
+    openwithdialog.cpp  openwithdialog.h
+    aboutdialog.cpp  aboutdialog.h
 )
+
+# The license texts, compiled in for Help > About > Licenses (aboutdialog.h).
+qt_add_resources(anyfile_app "legal"
+    PREFIX "/legal"
+    BASE "${PROJECT_SOURCE_DIR}"
+    FILES
+        "${PROJECT_SOURCE_DIR}/LICENSE"
+        "${PROJECT_SOURCE_DIR}/THIRD_PARTY_NOTICES.md"
+        "${PROJECT_SOURCE_DIR}/licenses/LGPL-3.0.txt"
+        "${PROJECT_SOURCE_DIR}/licenses/GPL-3.0.txt"
+        "${PROJECT_SOURCE_DIR}/licenses/libarchive.txt"
+        "${PROJECT_SOURCE_DIR}/licenses/zlib.txt"
+        "${PROJECT_SOURCE_DIR}/licenses/bzip2.txt"
+        "${PROJECT_SOURCE_DIR}/licenses/xz-liblzma-0BSD.txt"
+        "${PROJECT_SOURCE_DIR}/licenses/zstd-BSD.txt")
+
+# The icon at every size, for the window icon on Windows and Linux and for the
+# About box everywhere (assets/make_icons.py draws them).
+qt_add_resources(anyfile_app "appicon"
+    PREFIX "/icons"
+    BASE "${PROJECT_SOURCE_DIR}/assets"
+    FILES
+        "${PROJECT_SOURCE_DIR}/assets/anyfile-16.png"
+        "${PROJECT_SOURCE_DIR}/assets/anyfile-24.png"
+        "${PROJECT_SOURCE_DIR}/assets/anyfile-32.png"
+        "${PROJECT_SOURCE_DIR}/assets/anyfile-48.png"
+        "${PROJECT_SOURCE_DIR}/assets/anyfile-64.png"
+        "${PROJECT_SOURCE_DIR}/assets/anyfile-128.png"
+        "${PROJECT_SOURCE_DIR}/assets/anyfile-256.png"
+        "${PROJECT_SOURCE_DIR}/assets/anyfile-512.png")
+
+# Open with: one backend per platform (platform/openwith.h). xdgapps is built
+# everywhere, so its tests run on every CI runner.
+if(APPLE)
+    target_sources(anyfile_app PRIVATE platform/openwith_mac.mm)
+    target_link_libraries(anyfile_app PRIVATE "-framework AppKit" "-framework CoreServices")
+elseif(WIN32)
+    target_sources(anyfile_app PRIVATE platform/openwith_win.cpp)
+    target_link_libraries(anyfile_app PRIVATE ole32 shlwapi uuid)
+else()
+    target_sources(anyfile_app PRIVATE platform/openwith_linux.cpp)
+endif()
 target_include_directories(anyfile_app PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/..>)
 target_link_libraries(anyfile_app PUBLIC anyfile::core Qt6::Widgets Qt6::Gui)
@@ -78,7 +124,7 @@ set_target_properties(anyfile PROPERTIES
 )
 
 if(ANYFILE_BUILD_TESTS)
-    add_executable(anyfile_app_tests tests/test_app.cpp)
+    add_executable(anyfile_app_tests tests/test_app.cpp tests/test_openwith.cpp)
     target_link_libraries(anyfile_app_tests PRIVATE anyfile_app)
     target_include_directories(anyfile_app_tests PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/../core/tests)
