@@ -59,8 +59,11 @@ struct Tree {
 
 TEST(xdg_split_exec_follows_the_quoting_rules) {
     using L = QStringList;
-    CHECK_EQ(*xdg::splitExec(R"("/opt/My App/bin/app" --name "a \"b\" \$HOME" %F)"),
-             (L{"/opt/My App/bin/app", "--name", "a \"b\" $HOME", "%F"}));
+    // In a variable, not inside CHECK_EQ: MSVC cannot stringify a raw string
+    // literal that a macro argument contains.
+    const char *quoted = R"("/opt/My App/bin/app" --name "a \"b\" \$HOME" %F)";
+    const L want{"/opt/My App/bin/app", "--name", "a \"b\" $HOME", "%F"};
+    CHECK_EQ(*xdg::splitExec(QString::fromUtf8(quoted)), want);
     CHECK_EQ(*xdg::splitExec("  gedit   %U  "), (L{"gedit", "%U"}));
     CHECK(!xdg::splitExec(R"(app "unterminated)").has_value());
 }

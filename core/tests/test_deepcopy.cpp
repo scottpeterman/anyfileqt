@@ -90,11 +90,14 @@ TEST(deep_copy_round_trip_is_identical) {
 
 TEST(deep_tree_on_a_small_stack) {
     // macOS gives a secondary thread 512 KB of stack, and the job runs on one.
-    // 256 KB here, and a chain about as deep as Linux's PATH_MAX allows.
+    // 256 KB here, and a chain about as deep as this platform's PATH_MAX
+    // allows: 1500 levels on Linux, about 400 on macOS.
     Scratch t;
     const QString src = t.path() + "/src/tree";
+    const int room = int(PATH_MAX) - int(enc(t.path()).size()) - 64;
+    const int depth = qMin(1500, room / 2 - 10);
     QString d = src;
-    for (int i = 0; i < 1500; ++i) d += "/d";
+    for (int i = 0; i < depth; ++i) d += "/d";
     fx::put(d + "/leaf.txt", "bottom");
     QDir().mkpath(t.path() + "/dst");
 

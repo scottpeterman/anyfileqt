@@ -234,6 +234,13 @@ bool FileJob::extractOne(const QString &src, qint64 doneBefore) {
         addError(target, QStringLiteral("Could not create a folder here to extract into"));
         return true;
     }
+    // Its real path, with every symlink on the way resolved. libarchive's
+    // ARCHIVE_EXTRACT_SECURE_SYMLINKS checks each component of the absolute
+    // path it is given, so a destination reached through a link -- macOS's
+    // /tmp and /var are both links into /private -- would refuse every entry.
+    // Resolved, the only links it can meet are ones the archive made, which
+    // is what the check is for.
+    if (const QString real = QFileInfo(work).canonicalFilePath(); !real.isEmpty()) work = real;
 
     struct archive *a = archive_read_new();
     archive_read_support_filter_all(a);

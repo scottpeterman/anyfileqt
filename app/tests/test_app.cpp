@@ -513,6 +513,11 @@ TEST(navtree_click_navigates_and_window_follows_the_pane) {
     Settings s;
     MainWindow w(&s);
     CHECK(!w.isDualPane());  // Explorer's layout on a first run
+    // The window's own volume scan reports the real disks once, off-thread.
+    // Waiting for it first keeps it from replacing the scratch volume below
+    // halfway through the case -- on macOS the real root then wins, and the
+    // scratch folder under /var, a hidden folder, is not in its tree.
+    CHECK(waitFor([&] { return !w.navPane()->volumeRoots().isEmpty(); }, 10000));
     w.navPane()->setVolumes({fakeVolume(r)});
 
     // The pane moves; the tree follows.
