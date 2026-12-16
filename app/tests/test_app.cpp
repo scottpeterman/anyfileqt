@@ -24,6 +24,10 @@
 #include "app/dropaction.h"
 #include "app/filepane.h"
 #include "app/fsproxy.h"
+#ifdef Q_OS_WIN
+#include <windows.h>  // SetFileAttributesW, for the hidden-folder case
+#endif
+
 #include "app/aboutdialog.h"
 #include "app/mainwindow.h"
 #include "app/navpane.h"
@@ -480,6 +484,11 @@ TEST(navtree_hidden_toggle) {
     const QString r = QDir::cleanPath(t.path());
     QDir().mkpath(r + "/.secret");
     QDir().mkpath(r + "/plain");
+#ifdef Q_OS_WIN
+    // Hidden on Windows is an attribute, not a leading dot.
+    SetFileAttributesW(reinterpret_cast<const wchar_t *>(QDir::toNativeSeparators(r + "/.secret").utf16()),
+                       FILE_ATTRIBUTE_HIDDEN);
+#endif
     NavPane nav;
     nav.setVolumes({fakeVolume(r)});
     nav.itemForPath(r)->setExpanded(true);

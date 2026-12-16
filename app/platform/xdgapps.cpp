@@ -486,7 +486,9 @@ bool Database::setDefault(const QString &mimeType, const QString &id, QString *e
 
     QDir().mkpath(m_dirs.configHome);
     QSaveFile f(path);
-    if (!f.open(QIODevice::WriteOnly | QIODevice::Text)) {
+    // Binary, not Text: freedesktop files are LF-only, and Text mode would
+    // write CRLF where the platform's newline is that.
+    if (!f.open(QIODevice::WriteOnly)) {
         if (error) *error = f.errorString();
         return false;
     }
