@@ -30,8 +30,8 @@ Pass every option explicitly: `option()` honours an existing cache entry, so a c
 The suites run directly too, and print a case count that ctest hides:
 
 ```bash
-./build/core/anyfile_core_tests                              # 61 cases
-QT_QPA_PLATFORM=offscreen ./build/app/anyfile_app_tests      # 40 cases
+./build/core/anyfile_core_tests                              # 62 cases
+QT_QPA_PLATFORM=offscreen ./build/app/anyfile_app_tests      # 43 cases
 ./build/core/anyfile_core_tests natural                      # only cases whose name contains "natural"
 ```
 

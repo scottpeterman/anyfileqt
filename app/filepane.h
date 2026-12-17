@@ -11,6 +11,8 @@
 // watches, and two panes fighting over it means one of them stops updating.
 #pragma once
 
+#include <functional>
+
 #include <QList>
 #include <QSet>
 #include <QStringList>
@@ -62,6 +64,13 @@ public:
     // Selects path once the model has it, then opens its name for editing:
     // what Explorer does with an archive it has just made.
     void selectAndRename(const QString &path);
+
+    // What a double-click on an executable script does: GNOME Files' choice.
+    enum class ScriptChoice { RunInTerminal, Run, Open, Cancel };
+    // The question, replaceable so the tests can answer it.
+    void setScriptPrompt(std::function<ScriptChoice(const QString &path)> prompt) {
+        m_scriptPrompt = std::move(prompt);
+    }
     void openSelected();
 
     void setViewMode(ViewMode mode);
@@ -133,6 +142,7 @@ private:
 
     QSet<QString> m_pendingSelect;
     QString m_pendingRename;
+    std::function<ScriptChoice(const QString &)> m_scriptPrompt;
     int m_selectGen = 0;
     bool m_inRetrySelect = false;
 };

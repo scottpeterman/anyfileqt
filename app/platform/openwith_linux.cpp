@@ -11,6 +11,7 @@
 
 #include <memory>
 
+#include "app/platform/platform.h"
 #include "app/platform/xdgapps.h"
 
 namespace anyfile::platform {
@@ -41,27 +42,6 @@ QStringList typesOf(const QString &path) {
     for (const QString &p : t.allAncestors())
         if (p != QLatin1String("application/octet-stream")) out << p;
     return out;
-}
-
-// Terminal=true applications (vim, htop) need a terminal to run in. Each of
-// these takes the command after the flag shown.
-QStringList terminalPrefix() {
-    const QList<QPair<QString, QStringList>> terms = {
-        {qEnvironmentVariable("TERMINAL"), {QStringLiteral("-e")}},
-        {QStringLiteral("x-terminal-emulator"), {QStringLiteral("-e")}},
-        {QStringLiteral("gnome-terminal"), {QStringLiteral("--")}},
-        {QStringLiteral("konsole"), {QStringLiteral("-e")}},
-        {QStringLiteral("xfce4-terminal"), {QStringLiteral("-x")}},
-        {QStringLiteral("kitty"), {}},
-        {QStringLiteral("alacritty"), {QStringLiteral("-e")}},
-        {QStringLiteral("xterm"), {QStringLiteral("-e")}},
-    };
-    for (const auto &t : terms) {
-        if (t.first.isEmpty()) continue;
-        const QString exe = QStandardPaths::findExecutable(t.first);
-        if (!exe.isEmpty()) return QStringList{exe} + t.second;
-    }
-    return {};
 }
 
 }  // namespace
@@ -108,7 +88,8 @@ bool openWith(const QStringList &paths, const AppInfo &app, QString *error) {
         if (error) *error = QStringLiteral("%1 has an Exec line that cannot be read.").arg(app.name);
         return false;
     }
-    const QStringList term = e->terminal ? terminalPrefix() : QStringList();
+    // Terminal=true applications (vim, htop) need a terminal to run in.
+    const QStringList term = e->terminal ? terminalCommand() : QStringList();
     if (e->terminal && term.isEmpty()) {
         if (error) *error = QStringLiteral("%1 needs a terminal, and none was found.").arg(app.name);
         return false;

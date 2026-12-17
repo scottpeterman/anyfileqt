@@ -8,10 +8,15 @@
 
 #include <QDesktopServices>
 #include <QDir>
+#include <QFile>
 #include <QFileInfo>
 #include <QProcess>
 #include <QStandardPaths>
 #include <QUrl>
+
+#ifndef Q_OS_WIN
+#include <unistd.h>  // access()
+#endif
 
 namespace anyfile::platform {
 
@@ -57,6 +62,139 @@ bool revealInFileManager(const QString &path) {
 #endif
 }
 
+#if !defined(Q_OS_WIN) && !defined(Q_OS_MACOS)
+namespace {
+
+// Each terminal and the flag after which it takes a command to run.
+struct Term {
+    const char *name;
+    QStringList flag;
+};
+const QList<Term> &terminals() {
+    static const QList<Term> t = {
+        {"x-terminal-emulator", {QStringLiteral("-e")}},
+        {"gnome-terminal", {QStringLiteral("--")}},
+        {"konsole", {QStringLiteral("-e")}},
+        {"xfce4-terminal", {QStringLiteral("-x")}},
+        {"mate-terminal", {QStringLiteral("-x")}},
+        {"terminator", {QStringLiteral("-x")}},
+        {"tilix", {QStringLiteral("-e")}},
+        {"lxterminal", {QStringLiteral("-e")}},
+        {"qterminal", {QStringLiteral("-e")}},
+        {"kitty", {}},
+        {"foot", {}},
+        {"alacritty", {QStringLiteral("-e")}},
+        {"wezterm", {QStringLiteral("start"), QStringLiteral("--")}},
+        {"xterm", {QStringLiteral("-e")}},
+    };
+    return t;
+}
+
+}  // namespace
+#endif
+
+QStringList terminalCommand() {
+#if defined(Q_OS_WIN) || defined(Q_OS_MACOS)
+    return {};
+#else
+    // $TERMINAL takes the flag of the terminal it names, "-e" if unknown --
+    // the one nearly every terminal accepts.
+    const QString env = qEnvironmentVariable("TERMINAL");
+    if (!env.isEmpty()) {
+        const QString exe = QStandardPaths::findExecutable(env);
+        if (!exe.isEmpty()) {
+            const QString base = QFileInfo(exe).fileName();
+            for (const Term &t : terminals())
+                if (base == QLatin1String(t.name)) return QStringList{exe} + t.flag;
+            return {exe, QStringLiteral("-e")};
+        }
+    }
+    for (const Term &t : terminals()) {
+        const QString exe = QStandardPaths::findExecutable(QString::fromLatin1(t.name));
+        if (!exe.isEmpty()) return QStringList{exe} + t.flag;
+    }
+    return {};
+#endif
+}
+
+Executable executableKind(const QString &path) {
+#if defined(Q_OS_WIN) || defined(Q_OS_MACOS)
+    Q_UNUSED(path);
+    return Executable::No;
+#else
+    const QFileInfo fi(path);  // a link to a program is the program
+    if (!fi.isFile()) return Executable::No;
+    if (::access(QFile::encodeName(fi.absoluteFilePath()).constData(), X_OK) != 0)
+        return Executable::No;
+    QFile f(fi.absoluteFilePath());
+    if (!f.open(QIODevice::ReadOnly)) return Executable::No;
+    const QByteArray head = f.read(4);
+    if (head == QByteArray("\x7f" "ELF", 4)) return Executable::Binary;
+    if (head.startsWith("#!")) return Executable::Script;
+    // Executable text with no "#!" is usually a file that lost its mode bits
+    // on a copy from FAT or a zip; it opens as the text it is.
+    return Executable::No;
+#endif
+}
+
+bool runExecutable(const QString &path, QString *error) {
+    const QFileInfo fi(path);
+    // Fully detached: no stdin, stdout or stderr shared with AnyFile, which
+    // may itself have been started from a terminal -- a program run from here
+    // must not read that terminal, or keep its pipes open after AnyFile exits.
+    QProcess p;
+    p.setProgram(fi.absoluteFilePath());
+    p.setWorkingDirectory(fi.absolutePath());
+    p.setStandardInputFile(QProcess::nullDevice());
+    p.setStandardOutputFile(QProcess::nullDevice());
+    p.setStandardErrorFile(QProcess::nullDevice());
+    if (p.startDetached()) return true;
+    if (error)
+        *error = QStringLiteral("\"%1\" could not be started. If it is on a shared or removable "
+                                "drive, that drive may not allow running programs.")
+                     .arg(fi.fileName());
+    return false;
+}
+
+bool runInTerminal(const QString &path, QString *error) {
+    const QFileInfo fi(path);
+#if defined(Q_OS_MACOS)
+    if (QProcess::startDetached(QStringLiteral("/usr/bin/open"),
+                                {QStringLiteral("-a"), QStringLiteral("Terminal"), fi.absoluteFilePath()}))
+        return true;
+    if (error) *error = QStringLiteral("Terminal could not be opened.");
+    return false;
+#elif defined(Q_OS_WIN)
+    // A console window that stays open after the program ends.
+    const QString native = QDir::toNativeSeparators(fi.absoluteFilePath());
+    if (QProcess::startDetached(QStringLiteral("cmd.exe"),
+                                {QStringLiteral("/k"), QLatin1Char('"') + native + QLatin1Char('"')},
+                                QDir::toNativeSeparators(fi.absolutePath())))
+        return true;
+    if (error) *error = QStringLiteral("A console window could not be opened.");
+    return false;
+#else
+    const QStringList term = terminalCommand();
+    if (term.isEmpty()) {
+        if (error)
+            *error = QStringLiteral("No terminal emulator was found. Install one (for example: "
+                                    "sudo apt install xterm), or set $TERMINAL.");
+        return false;
+    }
+    // In the program's own folder; then the status, and a pause, so the
+    // window does not vanish with the output.
+    static const QString script = QStringLiteral(
+        "cd \"$(dirname \"$1\")\" || exit 1; \"$1\"; s=$?; "
+        "printf '\\n[%s exited with status %d] Press Enter to close.' \"$(basename \"$1\")\" \"$s\"; "
+        "read _");
+    const QStringList cmd = term + QStringList{QStringLiteral("/bin/sh"), QStringLiteral("-c"), script,
+                                               QStringLiteral("sh"), fi.absoluteFilePath()};
+    if (QProcess::startDetached(cmd.first(), cmd.mid(1), fi.absolutePath())) return true;
+    if (error) *error = QStringLiteral("%1 could not be started.").arg(QFileInfo(term.first()).fileName());
+    return false;
+#endif
+}
+
 bool openTerminalAt(const QString &dir) {
 #if defined(Q_OS_WIN)
     const QString native = QDir::toNativeSeparators(dir);
@@ -69,21 +207,10 @@ bool openTerminalAt(const QString &dir) {
     return QProcess::startDetached(QStringLiteral("/usr/bin/open"),
                                    {QStringLiteral("-a"), QStringLiteral("Terminal"), dir});
 #else
-    // $TERMINAL first, then the Debian alternative, then the common ones.
-    // Every one of these starts in its own working directory, which
-    // startDetached sets.
-    QStringList candidates;
-    const QString env = qEnvironmentVariable("TERMINAL");
-    if (!env.isEmpty()) candidates << env;
-    candidates << QStringLiteral("x-terminal-emulator") << QStringLiteral("gnome-terminal")
-               << QStringLiteral("konsole") << QStringLiteral("xfce4-terminal")
-               << QStringLiteral("kitty") << QStringLiteral("alacritty")
-               << QStringLiteral("xterm");
-    for (const QString &c : candidates) {
-        const QString exe = QStandardPaths::findExecutable(c);
-        if (!exe.isEmpty() && QProcess::startDetached(exe, {}, dir)) return true;
-    }
-    return false;
+    // The terminal on its own, without a command: every one of these starts
+    // in its working directory, which startDetached sets.
+    const QStringList term = terminalCommand();
+    return !term.isEmpty() && QProcess::startDetached(term.first(), {}, dir);
 #endif
 }
 

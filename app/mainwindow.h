@@ -78,6 +78,7 @@ private:
     void fillOpenWithMenu(QMenu *menu);
     void chooseOpenWith();
     QStringList archiveSelection() const;  // every selected item is an archive file
+    QStringList runnableSelection() const;  // every selected item is a program (Linux)
     void addArchiveActions(QMenu &menu);
     void compressSelection(ArchiveFormat format);
     void extractSelection(bool intoFolder, const QString &dest = QString());

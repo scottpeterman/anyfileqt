@@ -532,6 +532,15 @@ void MainWindow::showProperties() {
     dlg->show();
 }
 
+// --- running programs -------------------------------------------------------------
+
+QStringList MainWindow::runnableSelection() const {
+    const QStringList sel = m_active ? m_active->selectedPaths() : QStringList();
+    for (const QString &p : sel)
+        if (platform::executableKind(p) == platform::Executable::No) return {};
+    return sel;
+}
+
 // --- compress and extract -------------------------------------------------------
 
 QStringList MainWindow::archiveSelection() const {
@@ -632,6 +641,21 @@ void MainWindow::showContextMenu(const QPoint &globalPos) {
     QMenu m(this);
     if (!m_active->selectedPaths().isEmpty()) {
         m.addAction(m_open);
+        const QStringList programs = runnableSelection();
+        if (!programs.isEmpty()) {
+            m.addAction(tr("Run"), this, [this, programs] {
+                for (const QString &p : programs) {
+                    QString err;
+                    if (!platform::runExecutable(p, &err)) showError(err);
+                }
+            });
+            m.addAction(tr("Run in terminal"), this, [this, programs] {
+                for (const QString &p : programs) {
+                    QString err;
+                    if (!platform::runInTerminal(p, &err)) showError(err);
+                }
+            });
+        }
         if (!openableSelection().isEmpty()) {
             // Filled when it opens, so the registry is only asked about files
             // someone actually right-clicked.
