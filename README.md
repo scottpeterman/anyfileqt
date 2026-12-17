@@ -6,7 +6,7 @@ A Windows-styled file manager for Linux, macOS and Windows. C++17 and Qt 6, with
 
 Explorer's layout and habits on every platform: a command bar, a folder tree with Quick access and This PC, an address bar with back/forward/up, Details and Icons views, Explorer's keyboard shortcuts and naming rules. One pane by default, as Explorer; Dual pane (Ctrl+\\, Cmd+\\ on macOS) puts a second one beside it, Total Commander style. An operation queue runs underneath.
 
-## What works in 0.1.4
+## What works in 0.1.5
 
 - **Folder tree**: every Quick access entry and volume expands into its folders, listed off the UI thread when first opened, so a dead network mount shows "Loading..." rather than freezing the window. The tree follows the main pane, expanding down to whatever folder it shows. Open folders are watched, and changes merge in without collapsing anything. Arrow keys navigate after a short pause, folders accept drops, and resting a drag on a folder opens it. On macOS, bundles (.app and the like) are files here, as in Finder.
 - **Browsing**: details and icon views sharing one selection, folders first on every platform, natural sort (file2 before file10), per-folder search, hidden-items toggle, back/forward/up history, typed or relative paths in the address bar with folder completion.
@@ -111,7 +111,7 @@ Every push to `main` builds, tests and packages on Linux, macOS (arm64) and Wind
 To publish a release, bump `project(VERSION)` in `CMakeLists.txt`, commit, tag the commit, and push both together. The tag's run then builds once and creates the GitHub release with all three packages:
 
 ```bash
-git tag v0.1.4 && git push --atomic origin main v0.1.4
+git tag v0.1.5 && git push --atomic origin main v0.1.5
 ```
 
 ## Layout
