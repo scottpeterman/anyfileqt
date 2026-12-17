@@ -438,6 +438,9 @@ TEST(navtree_reveal_expands_down_to_the_folder) {
     CHECK_EQ(nav.childNames(nav.itemForPath(r)), (QStringList{"a", "z"}));
     CHECK_EQ(nav.childNames(nav.itemForPath(r + "/a")), (QStringList{"b", "b2"}));
     // Look-ahead: c and b2 have no subfolders, so no arrow and no rows.
+    // The arrows come from the second pass of each listing, which can still
+    // be out when the selection lands.
+    CHECK(waitFor([&] { return nav.isIdle(); }));
     CHECK_EQ(nav.itemForPath(r + "/a/b/c")->childCount(), 0);
     CHECK_EQ(nav.itemForPath(r + "/a/b2")->childCount(), 0);
     // z was never opened: one placeholder row at most, no listing.
@@ -509,6 +512,10 @@ TEST(navtree_volume_change_keeps_open_rows) {
     nav.setVolumes({fakeVolume(r)});
     nav.revealPath(r + "/a/b");
     CHECK(waitFor([&] { return nav.currentPath() == r + "/a/b"; }));
+    // Settled first -- the selection can land before the look-ahead pass of
+    // the last listing returns -- so that idle below means the volume change
+    // started no listing of its own.
+    CHECK(waitFor([&] { return nav.isIdle(); }));
     nav.setVolumes({fakeVolume(r), fakeVolume(u.path())});  // a stick arrives
     CHECK(nav.itemForPath(r + "/a") && nav.itemForPath(r + "/a")->isExpanded());
     CHECK_EQ(nav.currentPath(), r + "/a/b");  // synchronously: nothing relisted
