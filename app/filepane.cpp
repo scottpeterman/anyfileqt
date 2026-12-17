@@ -1,9 +1,13 @@
 // app/filepane.cpp
 #include "app/filepane.h"
 
+#include "app/platform/platform.h"
+
 #include <QApplication>
 #include <QCompleter>
 #include <QDesktopServices>
+#include <QMessageBox>
+#include <QPushButton>
 #include <QDir>
 #include <QEvent>
 #include <QFileInfo>
@@ -82,6 +86,26 @@ QToolButton *navButton(QWidget *parent, QStyle::StandardPixmap icon, const QStri
 }  // namespace
 
 FilePane::FilePane(QWidget *parent) : QWidget(parent) {
+    // GNOME Files' question for an executable script, Run in Terminal first:
+    // a script is as often something to read as something to run, and in a
+    // terminal its output can be seen.
+    m_scriptPrompt = [this](const QString &path) {
+        QMessageBox box(this);
+        box.setIcon(QMessageBox::Question);
+        box.setWindowTitle(tr("Run or open?"));
+        box.setText(tr("\"%1\" is an executable script. Run it, or open it?")
+                        .arg(QFileInfo(path).fileName()));
+        QPushButton *term = box.addButton(tr("Run in Terminal"), QMessageBox::AcceptRole);
+        QPushButton *run = box.addButton(tr("Run"), QMessageBox::AcceptRole);
+        QPushButton *open = box.addButton(tr("Open"), QMessageBox::AcceptRole);
+        box.addButton(QMessageBox::Cancel);
+        box.setDefaultButton(term);
+        box.exec();
+        if (box.clickedButton() == term) return ScriptChoice::RunInTerminal;
+        if (box.clickedButton() == run) return ScriptChoice::Run;
+        if (box.clickedButton() == open) return ScriptChoice::Open;
+        return ScriptChoice::Cancel;
+    };
     m_proxy = new FsProxyModel(this);
     buildModel();
 
@@ -440,6 +464,26 @@ void FilePane::openIndex(const QModelIndex &proxyIndex) {
         if (!setPath(path))
             emit errorMessage(tr("\"%1\" is not available.").arg(QDir::toNativeSeparators(path)));
         return;
+    }
+    // Linux: a program runs, a script asks (platform.h). Elsewhere these
+    // are always No and the system's own open runs programs.
+    switch (platform::executableKind(path)) {
+    case platform::Executable::Binary: {
+        QString err;
+        if (!platform::runExecutable(path, &err)) emit errorMessage(err);
+        return;
+    }
+    case platform::Executable::Script: {
+        const ScriptChoice choice = m_scriptPrompt(path);
+        if (choice == ScriptChoice::Cancel) return;
+        if (choice == ScriptChoice::Open) break;  // as any other file, below
+        QString err;
+        const bool ok = choice == ScriptChoice::RunInTerminal ? platform::runInTerminal(path, &err)
+                                                              : platform::runExecutable(path, &err);
+        if (!ok) emit errorMessage(err);
+        return;
+    }
+    case platform::Executable::No: break;
     }
     if (!QDesktopServices::openUrl(QUrl::fromLocalFile(path)))
         emit errorMessage(tr("There is no application set to open \"%1\".").arg(fi.fileName()));

@@ -5,6 +5,7 @@
 //
 //   QT_QPA_PLATFORM=offscreen anyfile_app_tests [substr]
 #include <QApplication>
+#include <QThread>
 
 #include <cstdio>
 #include <QElapsedTimer>
@@ -32,6 +33,7 @@
 #include "app/mainwindow.h"
 #include "app/navpane.h"
 #include "app/opspanel.h"
+#include "app/platform/platform.h"
 #include "app/propertiesdialog.h"
 #include "app/settings.h"
 #include "fixtures.h"
@@ -642,6 +644,104 @@ TEST(about_shows_qt_and_every_license_is_compiled_in) {
         CHECK(text.contains(marks.at(i), Qt::CaseInsensitive));
     }
 }
+
+// --- running programs (Linux) ---------------------------------------------------
+
+#if !defined(Q_OS_WIN) && !defined(Q_OS_MACOS)
+namespace {
+
+void putExec(const QString &path, const QByteArray &data) {
+    fx::put(path, data);
+    QFile::setPermissions(path, QFile::permissions(path) | QFileDevice::ExeOwner | QFileDevice::ExeUser);
+}
+
+// A script that records the folder it ran in, so a run can be seen.
+QByteArray marker(const QString &out) {
+    return "#!/bin/sh\npwd > '" + out.toUtf8() + "'\n";
+}
+
+struct EnvVar {
+    QByteArray name, old;
+    EnvVar(const char *n, const QString &v) : name(n), old(qgetenv(n)) { qputenv(n, v.toLocal8Bit()); }
+    ~EnvVar() {
+        if (old.isEmpty()) qunsetenv(name.constData());
+        else qputenv(name.constData(), old);
+    }
+};
+
+}  // namespace
+
+TEST(run_executable_kinds) {
+    using platform::Executable;
+    QTemporaryDir t;
+    const QString d = t.path();
+    QFile::copy("/bin/true", d + "/prog");
+    QFile::setPermissions(d + "/prog", QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+    QFile::copy("/bin/true", d + "/prog-noexec");
+    QFile::setPermissions(d + "/prog-noexec", QFileDevice::ReadOwner | QFileDevice::WriteOwner);
+    putExec(d + "/tool.sh", "#!/bin/sh\necho hi\n");
+    putExec(d + "/notes.txt", "just text that lost its mode bits\n");
+    QFile::link(d + "/tool.sh", d + "/tool-link");
+    QDir().mkpath(d + "/folder");
+
+    CHECK(platform::executableKind(d + "/prog") == Executable::Binary);
+    CHECK(platform::executableKind(d + "/prog-noexec") == Executable::No);
+    CHECK(platform::executableKind(d + "/tool.sh") == Executable::Script);
+    CHECK(platform::executableKind(d + "/tool-link") == Executable::Script);
+    CHECK(platform::executableKind(d + "/notes.txt") == Executable::No);
+    CHECK(platform::executableKind(d + "/folder") == Executable::No);
+}
+
+TEST(run_double_click_script_follows_the_choice) {
+    QTemporaryDir t;
+    const QString d = QDir::cleanPath(t.path());
+    QDir().mkpath(d + "/bin dir");
+    const QString script = d + "/bin dir/go.sh";
+    const QString out = d + "/ran.txt";
+    putExec(script, marker(out));
+
+    FilePane p;
+    CHECK(p.setPath(d + "/bin dir"));
+    CHECK(waitFor([&] { return p.visibleNames().contains("go.sh"); }));
+    p.selectPaths({script});
+    CHECK(waitFor([&] { return p.selectedPaths() == QStringList{script}; }));
+
+    QString asked;
+    FilePane::ScriptChoice answer = FilePane::ScriptChoice::Cancel;
+    p.setScriptPrompt([&](const QString &path) {
+        asked = path;
+        return answer;
+    });
+
+    p.openSelected();  // Cancel: asked, nothing run
+    CHECK_EQ(asked, script);
+    QThread::msleep(300);
+    CHECK(!fx::exists(out));
+
+    answer = FilePane::ScriptChoice::Run;  // runs, in its own folder
+    p.openSelected();
+    CHECK(waitFor([&] { return fx::get(out).trimmed() == (d + "/bin dir").toUtf8(); }, 5000));
+
+    // In a terminal: a stand-in that drops the "-e" and runs the command.
+    // A real terminal gives the program a tty of its own; the stand-in gives
+    // it /dev/null, so the closing "Press Enter" read ends at once.
+    QFile::remove(out);
+    putExec(d + "/fake-term", "#!/bin/sh\nshift\nexec \"$@\" </dev/null >/dev/null 2>&1\n");
+    EnvVar term("TERMINAL", d + "/fake-term");
+    CHECK_EQ(platform::terminalCommand(), (QStringList{d + "/fake-term", "-e"}));
+    answer = FilePane::ScriptChoice::RunInTerminal;
+    p.openSelected();
+    CHECK(waitFor([&] { return fx::get(out).trimmed() == (d + "/bin dir").toUtf8(); }, 5000));
+}
+
+TEST(run_terminal_flags_follow_the_terminal) {
+    QTemporaryDir t;
+    // $TERMINAL naming a known terminal takes that terminal's flag.
+    putExec(t.path() + "/gnome-terminal", "#!/bin/sh\n");
+    EnvVar term("TERMINAL", t.path() + "/gnome-terminal");
+    CHECK_EQ(platform::terminalCommand(), (QStringList{t.path() + "/gnome-terminal", "--"}));
+}
+#endif
 
 int main(int argc, char **argv) {
     QTemporaryDir cfg;
