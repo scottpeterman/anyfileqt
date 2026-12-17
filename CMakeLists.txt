@@ -15,7 +15,7 @@ cmake_minimum_required(VERSION 3.21)
 # configuring and "tapi error: malformed file". No-op off macOS.
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/MacSdk.cmake)
 
-project(anyfileqt VERSION 0.1.4 LANGUAGES CXX)
+project(anyfileqt VERSION 0.1.5 LANGUAGES CXX)
 # Objective-C++ for the Launch Services calls (app/platform/openwith_mac.mm).
 # Here rather than in app/: CMake wants a language enabled in the directory
 # common to every target that compiles or links it.
